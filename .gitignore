@@ -7,7 +7,6 @@ frontend/.vite/
 
 # Environment (user-specific settings — copy .env.example to .env)
 .env
-
 # Logs
 *.log
 shared/logs.log
@@ -44,6 +43,7 @@ shared/parse_with_catbuffer.js
 # User-specific preset & runtime data
 shared/custom-preset.yml
 shared/.ui-meta.json
+shared
 
 # Distribution ZIPs (large binaries — rebuild with draft/build-zips.ps1)
 draft/windows.zip

@@ -180,9 +180,9 @@ server.on('upgrade', (request: http.IncomingMessage, socket: import('stream').Du
         });
       });
 
-      clientWs.on('close', () => { try { upstream.close(); } catch {} });
-      upstream.on('close', () => { try { if (clientWs.readyState === WebSocket.OPEN) clientWs.close(); } catch {} });
-      upstream.on('error', () => { try { clientWs.close(); } catch {} });
+      clientWs.on('close', () => { try { upstream.close(); } catch { } });
+      upstream.on('close', () => { try { if (clientWs.readyState === WebSocket.OPEN) clientWs.close(); } catch { } });
+      upstream.on('error', () => { try { clientWs.close(); } catch { } });
     });
   } else {
     // Our own log/status WebSocket
@@ -924,11 +924,11 @@ app.get('/api/preset', (req, res) => {
           // next run (safe, because they are the same values bootstrap would derive).
           const sinkAddressFields: Array<[string, string]> = [
             ['harvestNetworkFeeSinkAddressV1', 'harvestNetworkFeeSinkAddressV1'],
-            ['harvestNetworkFeeSinkAddress',   'harvestNetworkFeeSinkAddress'],
-            ['mosaicRentalFeeSinkAddressV1',   'mosaicRentalFeeSinkAddressV1'],
-            ['mosaicRentalFeeSinkAddress',     'mosaicRentalFeeSinkAddress'],
-            ['namespaceRentalFeeSinkAddressV1','namespaceRentalFeeSinkAddressV1'],
-            ['namespaceRentalFeeSinkAddress',  'namespaceRentalFeeSinkAddress'],
+            ['harvestNetworkFeeSinkAddress', 'harvestNetworkFeeSinkAddress'],
+            ['mosaicRentalFeeSinkAddressV1', 'mosaicRentalFeeSinkAddressV1'],
+            ['mosaicRentalFeeSinkAddress', 'mosaicRentalFeeSinkAddress'],
+            ['namespaceRentalFeeSinkAddressV1', 'namespaceRentalFeeSinkAddressV1'],
+            ['namespaceRentalFeeSinkAddress', 'namespaceRentalFeeSinkAddress'],
           ];
           for (const [propKey, flatKey] of sinkAddressFields) {
             const m = cfgContent.match(new RegExp(`^${propKey}\\s*=\\s*(\\S+)`, 'm'));
@@ -967,24 +967,51 @@ app.get('/api/preset/download', (req, res) => {
 app.post('/api/preset/import', (req, res) => {
   try {
     const { content, format } = req.body as { content: string; format: 'yaml' | 'json' };
-    let parsed: unknown;
 
+    if (!content) {
+      return res.status(400).json({ error: 'Content is required.' });
+    }
+
+    let parsed: any;
     if (format === 'json') {
       parsed = JSON.parse(content);
     } else {
       parsed = yaml.load(content);
     }
 
-    // Write as YAML
+    if (!parsed || typeof parsed !== 'object') {
+      return res.status(400).json({ error: 'Invalid preset format. Must be a valid YAML or JSON object.' });
+    }
+
+    // 1) 安定した YAML として custom-preset.yml を書き出し
     const yamlStr = yaml.dump(parsed, { lineWidth: 120, noRefs: true });
     fs.writeFileSync(PRESET_PATH, yamlStr, 'utf8');
 
-    res.json({ success: true, data: parsed });
+    // 2) インポートした内容から UI用メタデータ (.ui-meta.json) をサルベージして完全同期
+    const networkProperties = parsed.networkProperties || {};
+
+    // networkIdentifier を確実な数値型にキャスト (未定義ならデフォルトの 152 または 168)
+    const extractedNetworkIdentifier = networkProperties.networkIdentifier != null
+      ? Number(networkProperties.networkIdentifier)
+      : (parsed.networkIdentifier != null ? Number(parsed.networkIdentifier) : 152);
+
+    const uiMeta = {
+      preset: parsed.preset || parsed._preset || 'bootstrap',
+      assembly: parsed.assembly || parsed._assembly || 'dual',
+      catapultVersion: parsed.symbolServerImage ? 'v3' : (parsed._catapultVersion || 'v3'),
+      networkType: networkProperties.networkType || parsed.networkType || 'privateTest',
+      networkIdentifier: isNaN(extractedNetworkIdentifier) ? 152 : extractedNetworkIdentifier,
+      networkName: networkProperties.networkName || parsed._networkName || 'custom-symbol-network',
+    };
+
+    // UIメタファイルを書き出すことでフロント画面に入力値を即時流し込む
+    fs.writeFileSync(UI_META_PATH, JSON.stringify(uiMeta, null, 2), 'utf8');
+
+    res.json({ success: true, data: parsed, uiMeta });
   } catch (err: any) {
     res.status(400).json({ error: 'Failed to parse preset: ' + err.message });
   }
 });
-
 // =============================================================================
 // Addresses endpoint
 // =============================================================================
@@ -2405,113 +2432,113 @@ function patchMustacheTemplates(version: CatapultVersionDef, basePreset?: string
   broadcastLog(`[Pre-Patch] Version: ${version.id}, patches: ${patches.length}, template dirs: ${templateDirs.length}\n`);
 
   for (const templateDir of templateDirs) {
-  for (const patch of patches) {
-    const templatePath = path.join(templateDir, patch.file + '.mustache');
-    if (!fs.existsSync(templatePath)) {
-      broadcastLog(`[Pre-Patch] ⚠️  Template not found: ${templatePath}\n`);
-      continue;
-    }
-
-    let content = fs.readFileSync(templatePath, 'utf-8');
-    let patched = false;
-
-    for (const [key, defaultValue] of Object.entries(patch.props)) {
-      // Deterministically repair malformed defaults that break nemgen.
-      // Some cached symbol-bootstrap templates contain:
-      //   uniqueAggregateTransactionHash =
-      // or unresolved mustache placeholders with no concrete value.
-      // Normalize these to a concrete non-empty value before presence checks.
-      if (key === 'uniqueAggregateTransactionHash' && String(defaultValue).trim()) {
-        const malformedLineRegex = new RegExp(
-          `^(\\s*${key}\\s*=)\\s*(?:\\{\\{[^\\n]*\\}\\})?\\s*$`,
-          'm'
-        );
-        if (malformedLineRegex.test(content)) {
-          content = content.replace(malformedLineRegex, `$1 ${defaultValue}`);
-          patched = true;
-          broadcastLog(`[Pre-Patch]    ${key}: repaired malformed/empty template value -> ${defaultValue}\n`);
-        }
-      }
-
-      // Check if key already exists OUTSIDE of mustache conditional blocks.
-      // Keys inside {{#...}}...{{/...}} blocks may not be rendered, so we
-      // must not treat them as "already present".
-      const unconditional = content.replace(/\{\{#[^}]+\}\}[\s\S]*?\{\{\/[^}]+\}\}/g, '');
-      const keyRegex = new RegExp(`^\\s*${key}\\s*=`, 'm');
-      if (keyRegex.test(unconditional)) {
-        // Repair stale template pollution like `uniqueAggregateTransactionHash =`
-        // (empty value), which makes nemgen fail with property_malformed_error.
-        const emptyLineRegex = new RegExp(`^(\\s*${key}\\s*=)\\s*$`, 'm');
-        if (String(defaultValue).trim() && emptyLineRegex.test(content)) {
-          content = content.replace(emptyLineRegex, `$1 ${defaultValue}`);
-          patched = true;
-        }
+    for (const patch of patches) {
+      const templatePath = path.join(templateDir, patch.file + '.mustache');
+      if (!fs.existsSync(templatePath)) {
+        broadcastLog(`[Pre-Patch] ⚠️  Template not found: ${templatePath}\n`);
         continue;
       }
 
-      // Find the section and insert at the end of it (before next section)
-      const sectionIdx = content.indexOf(patch.section);
-      if (sectionIdx === -1) continue;
+      let content = fs.readFileSync(templatePath, 'utf-8');
+      let patched = false;
 
-      // Find the next real section header or mustache conditional block start
-      // after the target section — insert before whichever comes first.
-      const afterSection = content.slice(sectionIdx);
-      const nextRealSection = afterSection.search(/\n\[(?![{#/])/);
-      const nextMustacheBlock = afterSection.search(/\n\{\{#/);
-      let nextBoundary: number;
-      if (nextRealSection === -1 && nextMustacheBlock === -1) {
-        nextBoundary = -1;
-      } else if (nextRealSection === -1) {
-        nextBoundary = nextMustacheBlock;
-      } else if (nextMustacheBlock === -1) {
-        nextBoundary = nextRealSection;
-      } else {
-        nextBoundary = Math.min(nextRealSection, nextMustacheBlock);
+      for (const [key, defaultValue] of Object.entries(patch.props)) {
+        // Deterministically repair malformed defaults that break nemgen.
+        // Some cached symbol-bootstrap templates contain:
+        //   uniqueAggregateTransactionHash =
+        // or unresolved mustache placeholders with no concrete value.
+        // Normalize these to a concrete non-empty value before presence checks.
+        if (key === 'uniqueAggregateTransactionHash' && String(defaultValue).trim()) {
+          const malformedLineRegex = new RegExp(
+            `^(\\s*${key}\\s*=)\\s*(?:\\{\\{[^\\n]*\\}\\})?\\s*$`,
+            'm'
+          );
+          if (malformedLineRegex.test(content)) {
+            content = content.replace(malformedLineRegex, `$1 ${defaultValue}`);
+            patched = true;
+            broadcastLog(`[Pre-Patch]    ${key}: repaired malformed/empty template value -> ${defaultValue}\n`);
+          }
+        }
+
+        // Check if key already exists OUTSIDE of mustache conditional blocks.
+        // Keys inside {{#...}}...{{/...}} blocks may not be rendered, so we
+        // must not treat them as "already present".
+        const unconditional = content.replace(/\{\{#[^}]+\}\}[\s\S]*?\{\{\/[^}]+\}\}/g, '');
+        const keyRegex = new RegExp(`^\\s*${key}\\s*=`, 'm');
+        if (keyRegex.test(unconditional)) {
+          // Repair stale template pollution like `uniqueAggregateTransactionHash =`
+          // (empty value), which makes nemgen fail with property_malformed_error.
+          const emptyLineRegex = new RegExp(`^(\\s*${key}\\s*=)\\s*$`, 'm');
+          if (String(defaultValue).trim() && emptyLineRegex.test(content)) {
+            content = content.replace(emptyLineRegex, `$1 ${defaultValue}`);
+            patched = true;
+          }
+          continue;
+        }
+
+        // Find the section and insert at the end of it (before next section)
+        const sectionIdx = content.indexOf(patch.section);
+        if (sectionIdx === -1) continue;
+
+        // Find the next real section header or mustache conditional block start
+        // after the target section — insert before whichever comes first.
+        const afterSection = content.slice(sectionIdx);
+        const nextRealSection = afterSection.search(/\n\[(?![{#/])/);
+        const nextMustacheBlock = afterSection.search(/\n\{\{#/);
+        let nextBoundary: number;
+        if (nextRealSection === -1 && nextMustacheBlock === -1) {
+          nextBoundary = -1;
+        } else if (nextRealSection === -1) {
+          nextBoundary = nextMustacheBlock;
+        } else if (nextMustacheBlock === -1) {
+          nextBoundary = nextRealSection;
+        } else {
+          nextBoundary = Math.min(nextRealSection, nextMustacheBlock);
+        }
+        const insertPos = nextBoundary !== -1
+          ? sectionIdx + nextBoundary
+          : content.length;
+
+        content =
+          content.slice(0, insertPos).trimEnd() +
+          `\n${key} = ${defaultValue}\n` +
+          (nextBoundary !== -1 ? '\n' : '') +
+          content.slice(insertPos).trimStart();
+        patched = true;
       }
-      const insertPos = nextBoundary !== -1
-        ? sectionIdx + nextBoundary
-        : content.length;
 
-      content =
-        content.slice(0, insertPos).trimEnd() +
-        `\n${key} = ${defaultValue}\n` +
-        (nextBoundary !== -1 ? '\n' : '') +
-        content.slice(insertPos).trimStart();
-      patched = true;
-    }
-
-    // Repair broken mustache block markers in cached templates.
-    // If the opening guard tag is missing, symbol-bootstrap fails with
-    // "Unknown error rendering template" parse errors.
-    if (patch.file === 'config-network.properties') {
-      const treasuryOpen = '{{#treasuryReissuanceTransactionSignatures_has_items}}';
-      const treasuryClose = '{{/treasuryReissuanceTransactionSignatures_has_items}}';
-      if (!content.includes(treasuryOpen) && content.includes(treasuryClose)) {
-        const before = content;
-        content = content.replace(
-          /(\n\s*\[treasury_reissuance_transaction_signatures\]\s*\n)/,
-          `\n${treasuryOpen}$1`
-        );
-        if (content !== before) {
-          patched = true;
-          broadcastLog('[Pre-Patch]    repaired missing treasuryReissuanceTransactionSignatures_has_items open tag\n');
+      // Repair broken mustache block markers in cached templates.
+      // If the opening guard tag is missing, symbol-bootstrap fails with
+      // "Unknown error rendering template" parse errors.
+      if (patch.file === 'config-network.properties') {
+        const treasuryOpen = '{{#treasuryReissuanceTransactionSignatures_has_items}}';
+        const treasuryClose = '{{/treasuryReissuanceTransactionSignatures_has_items}}';
+        if (!content.includes(treasuryOpen) && content.includes(treasuryClose)) {
+          const before = content;
+          content = content.replace(
+            /(\n\s*\[treasury_reissuance_transaction_signatures\]\s*\n)/,
+            `\n${treasuryOpen}$1`
+          );
+          if (content !== before) {
+            patched = true;
+            broadcastLog('[Pre-Patch]    repaired missing treasuryReissuanceTransactionSignatures_has_items open tag\n');
+          }
         }
       }
-    }
 
-    if (patched) {
-      fs.writeFileSync(templatePath, content, 'utf-8');
-      broadcastLog(`[Pre-Patch] ✅ Patched: ${templateDir}/${patch.file}.mustache (${patch.section})\n`);
-      // Verify the patch was written correctly
-      const verify = fs.readFileSync(templatePath, 'utf-8');
-      for (const key of Object.keys(patch.props)) {
-        const ok = new RegExp(`^\\s*${key}\\s*=`, 'm').test(verify);
-        broadcastLog(`[Pre-Patch]    ${key}: ${ok ? '✅ present' : '❌ MISSING'}\n`);
+      if (patched) {
+        fs.writeFileSync(templatePath, content, 'utf-8');
+        broadcastLog(`[Pre-Patch] ✅ Patched: ${templateDir}/${patch.file}.mustache (${patch.section})\n`);
+        // Verify the patch was written correctly
+        const verify = fs.readFileSync(templatePath, 'utf-8');
+        for (const key of Object.keys(patch.props)) {
+          const ok = new RegExp(`^\\s*${key}\\s*=`, 'm').test(verify);
+          broadcastLog(`[Pre-Patch]    ${key}: ${ok ? '✅ present' : '❌ MISSING'}\n`);
+        }
+      } else {
+        broadcastLog(`[Pre-Patch] ✅ ${templateDir}/${patch.file}.mustache already OK\n`);
       }
-    } else {
-      broadcastLog(`[Pre-Patch] ✅ ${templateDir}/${patch.file}.mustache already OK\n`);
     }
-  }
   } // end for templateDirs
 }
 
@@ -2589,7 +2616,7 @@ function patchMustacheForSingleCurrency(): void {
     if (isSingleCurrency) {
       // Replace harvestingMosaicId to use currencyMosaicId value
       const original = 'harvestingMosaicId = {{{toHex harvestingMosaicId}}}';
-      const patched  = 'harvestingMosaicId = {{{toHex currencyMosaicId}}}';
+      const patched = 'harvestingMosaicId = {{{toHex currencyMosaicId}}}';
       if (content.includes(original)) {
         content = content.replace(original, patched);
         fs.writeFileSync(templatePath, content, 'utf-8');
@@ -2597,7 +2624,7 @@ function patchMustacheForSingleCurrency(): void {
       }
     } else {
       // Restore the original template if it was previously patched
-      const patched  = 'harvestingMosaicId = {{{toHex currencyMosaicId}}}';
+      const patched = 'harvestingMosaicId = {{{toHex currencyMosaicId}}}';
       const original = 'harvestingMosaicId = {{{toHex harvestingMosaicId}}}';
       if (content.includes(patched)) {
         content = content.replace(patched, original);
@@ -2695,7 +2722,7 @@ function resolveVersion(): CatapultVersionDef {
       const doc = yaml.load(fs.readFileSync(PRESET_PATH, 'utf-8')) as Record<string, unknown>;
       const img = String(doc.symbolServerImage ?? '').toLowerCase();
       broadcastLog(`[resolveVersion] custom-preset symbolServerImage=${img}\n`);
-      
+
       for (const ver of CATAPULT_VERSIONS) {
         // 'symbolplatform/symbol-server:gcc-1.0.3.9' から 'gcc-1.0.3.9' を抽出
         const expectedTag = ver.serverImage.split(':')[1]?.toLowerCase();
@@ -2708,7 +2735,7 @@ function resolveVersion(): CatapultVersionDef {
         }
       }
     }
-  } catch (err) { 
+  } catch (err) {
     broadcastLog(`[resolveVersion] Error reading preset: ${err}\n`);
   }
 
@@ -2724,7 +2751,7 @@ function resolveVersion(): CatapultVersionDef {
         return ver;
       }
     }
-  } catch (err) { 
+  } catch (err) {
     broadcastLog(`[resolveVersion] Error reading ui-meta: ${err}\n`);
   }
 
@@ -2776,8 +2803,8 @@ async function ensurePatchedImage(version: CatapultVersionDef): Promise<string> 
   const checkResult = await new Promise<number>((resolve) => {
     const cp = spawn('docker', ['image', 'inspect', patchedTag], { shell: true });
     cp.on('close', (code) => resolve(code ?? 1));
-    cp.stdout?.on('data', () => {}); // drain
-    cp.stderr?.on('data', () => {}); // drain
+    cp.stdout?.on('data', () => { }); // drain
+    cp.stderr?.on('data', () => { }); // drain
   });
 
   if (checkResult === 0) {
@@ -3809,7 +3836,7 @@ function readMosaicIdFromNemesisSeed(targetDir: string): string {
     const chosen = ids[ids.length - 1];
     const hex = chosen.toString(16).toUpperCase().padStart(16, '0');
     const formatted = "0x" + hex.match(/.{1,4}/g)!.join("'");
-    broadcastLog(`[MosaicID] Detected mosaic IDs in nemesis block: ${ids.map(id => '0x'+id.toString(16).toUpperCase().padStart(16,'0')).join(', ')}\n`);
+    broadcastLog(`[MosaicID] Detected mosaic IDs in nemesis block: ${ids.map(id => '0x' + id.toString(16).toUpperCase().padStart(16, '0')).join(', ')}\n`);
     broadcastLog(`[MosaicID] Using last (namespace) mosaic ID: ${formatted}\n`);
     return formatted;
   } catch (e: any) {
@@ -3878,7 +3905,7 @@ function backfillMosaicIds(targetDir: string, basePreset?: string): void {
     const npJoin = (presetDoc?.networkProperties as Record<string, unknown> | undefined) ?? {};
     const chainJoin = (npJoin.chain as Record<string, unknown> | undefined) ?? {};
     const joinCurrency = String(chainJoin.currencyMosaicId ?? '').trim();
-    const joinHarvest  = String(chainJoin.harvestingMosaicId ?? '').trim();
+    const joinHarvest = String(chainJoin.harvestingMosaicId ?? '').trim();
     if (joinCurrency || joinHarvest) {
       broadcastLog(`[MosaicID] Join-node mode: using IDs from custom-preset.yml\n`);
       broadcastLog(`[MosaicID]   currencyMosaicId  = ${joinCurrency || '(not set)'}\n`);
@@ -3886,8 +3913,8 @@ function backfillMosaicIds(targetDir: string, basePreset?: string): void {
       const patchMosaicFile = (cfgPath: string): void => {
         if (!fs.existsSync(cfgPath)) return;
         let c = fs.readFileSync(cfgPath, 'utf-8');
-        if (joinCurrency) c = c.replace(/^(currencyMosaicId\s*=\s*)\S+/m,  `$1${joinCurrency}`);
-        if (joinHarvest)  c = c.replace(/^(harvestingMosaicId\s*=\s*)\S+/m, `$1${joinHarvest}`);
+        if (joinCurrency) c = c.replace(/^(currencyMosaicId\s*=\s*)\S+/m, `$1${joinCurrency}`);
+        if (joinHarvest) c = c.replace(/^(harvestingMosaicId\s*=\s*)\S+/m, `$1${joinHarvest}`);
         fs.writeFileSync(cfgPath, c, 'utf-8');
         broadcastLog(`[MosaicID] Patched mosaic IDs in ${path.relative(targetDir, cfgPath)}\n`);
       };
@@ -4502,12 +4529,12 @@ async function fetchOfficialNetworkPeerUrls(basePreset: string): Promise<string[
 
   const endpoints = basePreset === 'testnet'
     ? [
-        'https://testnet.symbol.services/nodes?limit=100',
-        'https://symbol.services/nodes?network=testnet&limit=100',
-      ]
+      'https://testnet.symbol.services/nodes?limit=100',
+      'https://symbol.services/nodes?network=testnet&limit=100',
+    ]
     : [
-        'https://symbol.services/nodes?network=mainnet&limit=100',
-      ];
+      'https://symbol.services/nodes?network=mainnet&limit=100',
+    ];
 
   for (const endpoint of endpoints) {
     try {
@@ -5255,7 +5282,7 @@ function generateRestGatewayCert(targetDir: string, _forceRegen = false) {
 
     // Clean up leftover files from previous separate-CA approach
     for (const stale of ['rest-ca.key.pem', 'rest-ca.cert.pem',
-                          'rest-ca.cert.srl', 'node.csr.pem']) {
+      'rest-ca.cert.srl', 'node.csr.pem']) {
       const p = path.join(certDir, stale);
       if (fs.existsSync(p)) fs.unlinkSync(p);
     }
@@ -5530,7 +5557,7 @@ async function installImportedSeed(targetDir: string): Promise<void> {
 
   // --- Write seed files ---
   const seedBase = path.join(targetDir, 'nemesis', 'seed');
-  const seedDir  = path.join(seedBase, '00000');
+  const seedDir = path.join(seedBase, '00000');
   fs.mkdirSync(seedDir, { recursive: true });
 
   fs.writeFileSync(path.join(seedDir, '00001.dat'), elementBuf);
@@ -5672,7 +5699,7 @@ async function fetchAndBuildNemesisSeed(targetDir: string, sourceNodeUrl: string
 
   // --- Write seed files ---
   const seedBase = path.join(targetDir, 'nemesis', 'seed');
-  const seedDir  = path.join(seedBase, '00000');
+  const seedDir = path.join(seedBase, '00000');
   fs.mkdirSync(seedDir, { recursive: true });
 
   // 00001.dat
@@ -5695,7 +5722,7 @@ async function fetchAndBuildNemesisSeed(targetDir: string, sourceNodeUrl: string
   // 00001.proof  (version4 + epoch4 + point4 + height8 + hash32 + voteCount4 = 56)
   fs.writeFileSync(path.join(seedDir, '00001.proof'),
     Buffer.concat([writeUint32LE(1), writeUint32LE(1), writeUint32LE(1),
-                   writeUint64LE(1), hexToBuffer(meta.hash), writeUint32LE(0)]));
+    writeUint64LE(1), hexToBuffer(meta.hash), writeUint32LE(0)]));
 
   // 00001.stmt  (empty statement: 3 × uint32(0) = 12 bytes)
   fs.writeFileSync(path.join(seedDir, '00001.stmt'),
@@ -6302,10 +6329,10 @@ app.post('/api/seed/upload', (req, res) => {
 
       // Security: only allow known seed file names
       const allowed = ['00001.dat', '00001.stmt', 'hashes.dat',
-                       '00001.proof', 'proof.heights.dat',
-                       'index.dat', 'proof.index.dat',
-                       // Also accept data-format files (with 800-byte header)
-                       '00000.dat', '00000.stmt', '00000.proof'];
+        '00001.proof', 'proof.heights.dat',
+        'index.dat', 'proof.index.dat',
+        // Also accept data-format files (with 800-byte header)
+        '00000.dat', '00000.stmt', '00000.proof'];
       if (!allowed.includes(f.name)) {
         return res.status(400).json({ error: `Disallowed file name: ${f.name}` });
       }
@@ -6405,7 +6432,7 @@ app.get('/api/share/status', (_req, res) => {
     const hasSeed = fs.existsSync(importedSeed) || fs.existsSync(generatedSeed);
     const seedSource: 'imported' | 'generated' | 'none' =
       fs.existsSync(importedSeed) ? 'imported' :
-      fs.existsSync(generatedSeed) ? 'generated' : 'none';
+        fs.existsSync(generatedSeed) ? 'generated' : 'none';
 
     // Read network name & generation hash for display
     let networkName = '';
@@ -6778,7 +6805,7 @@ app.post('/api/share/import', (req, res) => {
 // Backup / Restore endpoints
 // =============================================================================
 
-/** GET /api/backup — download a ZIP containing node identity files */
+/** GET /api/backup — download a ZIP containing node identity files and block data */
 app.get('/api/backup', (_req, res) => {
   try {
     broadcastLog('[Backup] Creating node backup ZIP...\n');
@@ -6839,11 +6866,37 @@ app.get('/api/backup', (_req, res) => {
       }
     }
 
+    // 6) blockdata/ directory (ノードが停止中のみ安全にバックアップ可能)
+    if (networkStatus.state === 'stopped') {
+      const blockDataDir = path.join(TARGET_DIR, 'nodes', 'api-node-0', 'data'); // パス構造を target/nodes/api-node-0/data に調整
+      if (fs.existsSync(blockDataDir)) {
+        broadcastLog('[Backup] 📦 Node is stopped. Including block data (RocksDB) in backup...\n');
+
+        // 再帰的にdataフォルダ内のすべてのファイルを収集（サブフォルダ対応）
+        const addFilesRecursively = (dir: string, baseZipPath: string) => {
+          const items = fs.readdirSync(dir);
+          for (const item of items) {
+            const fp = path.join(dir, item);
+            const zp = path.join(baseZipPath, item);
+            if (fs.statSync(fp).isDirectory()) {
+              addFilesRecursively(fp, zp);
+            } else if (fs.statSync(fp).isFile()) {
+              filesToBackup.push({ diskPath: fp, zipPath: zp });
+            }
+          }
+        };
+        addFilesRecursively(blockDataDir, 'nodes/api-node-0/data');
+      }
+    } else {
+      broadcastLog('[Backup] ℹ️  Node is running. Skipping block data backup to avoid file corruption.\n');
+    }
+
     // Build backup metadata
     const backupMeta = {
       formatVersion: 1,
       type: 'node-backup',
       createdAt: new Date().toISOString(),
+      includesBlockData: networkStatus.state === 'stopped',
       files: filesToBackup.map((f) => f.zipPath),
     };
 
@@ -6882,11 +6935,13 @@ app.get('/api/backup/status', (_req, res) => {
   const addressesPath = path.join(TARGET_DIR, 'addresses.yml');
   const nemesisSeedDir = path.join(TARGET_DIR, 'nemesis', 'seed', '00000');
   const nemesisTxDir = path.join(TARGET_DIR, 'nemesis', 'transactions');
+  const blockDataDir = path.join(TARGET_DIR, 'nodes', 'api-node-0', 'data');
 
   const hasPreset = fs.existsSync(PRESET_PATH);
   const hasAddresses = fs.existsSync(addressesPath);
   const hasSeed = fs.existsSync(nemesisSeedDir) && fs.readdirSync(nemesisSeedDir).length > 0;
   const hasTx = fs.existsSync(nemesisTxDir) && fs.readdirSync(nemesisTxDir).length > 0;
+  const hasBlockData = fs.existsSync(blockDataDir) && fs.readdirSync(blockDataDir).length > 0;
 
   res.json({
     canBackup: hasPreset,
@@ -6895,12 +6950,14 @@ app.get('/api/backup/status', (_req, res) => {
       'addresses.yml': hasAddresses,
       'nemesis/seed/': hasSeed,
       'nemesis/transactions/': hasTx,
+      'nodes/api-node-0/data/ (BlockData)': hasBlockData,
     },
     nodeState: networkStatus.state,
+    blockBackupSafe: networkStatus.state === 'stopped',
   });
 });
 
-/** POST /api/restore — upload a backup ZIP and restore node identity */
+/** POST /api/restore — upload a backup ZIP and restore node identity & block data */
 app.post('/api/restore', (req, res) => {
   // Only allow restore when node is stopped
   if (networkStatus.state !== 'stopped') {
@@ -6930,10 +6987,6 @@ app.post('/api/restore', (req, res) => {
       }
 
       // ── Step 0: Clean existing runtime data ──────────────────────────
-      // We must remove blockchain data, databases, generated configs, and
-      // docker-compose files so that `symbol-bootstrap start` performs a
-      // fresh config/compose/run cycle instead of --upgrade (which would
-      // keep incompatible blocks from a different network).
       broadcastLog('[Restore] 🧹 Cleaning existing runtime data in target directory...\n');
 
       const { execSync } = await import('child_process');
@@ -6951,6 +7004,7 @@ app.post('/api/restore', (req, res) => {
       }
 
       // Directories to remove (runtime/generated data)
+      // nodes/ を削除することで、古い不整合なブロックデータも完全にクリアされます
       const dirsToClean = ['databases', 'nodes', 'docker', 'gateways'];
       for (const dir of dirsToClean) {
         const dirPath = path.join(TARGET_DIR, dir);
@@ -6960,21 +7014,27 @@ app.post('/api/restore', (req, res) => {
         }
       }
 
-      // Remove generated preset.yml (will be regenerated by config step)
+      // Remove generated preset.yml
       const generatedPreset = path.join(TARGET_DIR, 'preset.yml');
       if (fs.existsSync(generatedPreset)) {
         fs.unlinkSync(generatedPreset);
         broadcastLog('[Restore] 🗑️  Removed preset.yml (generated)\n');
       }
 
-      // Remove existing nemesis directory (will be replaced by backup)
+
+      // dataがあるときはフラグを入れる。
+      const restoreMarker = path.join(TARGET_DIR, '.restore_pending');
+      fs.writeFileSync(restoreMarker, 'true', 'utf-8');
+      broadcastLog('[Restore] 🚩 Marked target directory for fresh re-initialization (reset mode)\n');
+
+      // Remove existing nemesis directory
       const nemesisDir = path.join(TARGET_DIR, 'nemesis');
       if (fs.existsSync(nemesisDir)) {
         fs.rmSync(nemesisDir, { recursive: true, force: true });
         broadcastLog('[Restore] 🗑️  Removed nemesis/\n');
       }
 
-      // Remove existing addresses.yml (will be replaced by backup)
+      // Remove existing addresses.yml
       const existingAddresses = path.join(TARGET_DIR, 'addresses.yml');
       if (fs.existsSync(existingAddresses)) {
         fs.unlinkSync(existingAddresses);
@@ -7038,6 +7098,23 @@ app.post('/api/restore', (req, res) => {
         broadcastLog(`[Restore] 📦 ${entry.entryName} (${entry.getData().length}B)\n`);
       }
 
+      // 6) 【追加】Restore Block Data (RocksDB)
+      const blockEntries = entries.filter(
+        (e: any) => e.entryName.startsWith('nodes/api-node-0/data/') && !e.isDirectory,
+      );
+      if (blockEntries.length > 0) {
+        broadcastLog(`[Restore] 📦 Found ${blockEntries.length} block data files in backup. Restoring...\n`);
+        for (const entry of blockEntries) {
+          const destPath = path.join(TARGET_DIR, entry.entryName);
+          fs.mkdirSync(path.dirname(destPath), { recursive: true });
+          fs.writeFileSync(destPath, entry.getData());
+          restoredFiles.push(entry.entryName);
+        }
+        broadcastLog('[Restore] ✅ Block data (RocksDB) restored successfully\n');
+      } else {
+        broadcastLog('[Restore] ℹ️  No block data found in backup. Node will sync from nemesis block upon startup.\n');
+      }
+
       // Also copy seed files to SEED_DIR for the share/join system
       const seedDir00 = path.join(SEED_DIR, '00000');
       fs.mkdirSync(seedDir00, { recursive: true });
@@ -7049,12 +7126,18 @@ app.post('/api/restore', (req, res) => {
       }
 
       broadcastLog(`[Restore] ✅ Restored ${restoredFiles.length} files successfully\n`);
-      broadcastLog('[Restore] ℹ️  Runtime data was cleared. Start the node to regenerate configs and sync from scratch.\n');
+
+      if (blockEntries.length > 0) {
+        broadcastLog('[Restore] ℹ️  Identity & Block data restored. Start the node to regenerate configs and resume.\n');
+      } else {
+        broadcastLog('[Restore] ℹ️  Identity restored. Start the node to regenerate configs and sync from scratch.\n');
+      }
 
       res.json({
         success: true,
         restoredFiles,
-        message: 'Backup restored successfully. Existing data was cleared. Start the node to apply.',
+        hasBlockData: blockEntries.length > 0,
+        message: 'Backup restored successfully. Start the node to apply.',
       });
     } catch (err: any) {
       broadcastLog(`[Restore] ❌ Failed: ${err.message}\n`);
@@ -7450,9 +7533,22 @@ app.post('/api/commands/start', async (req, res) => {
       const dataExists = fs.existsSync(path.join(TARGET_DIR, 'nodes', 'api-node-0', 'data', '00000', '00001.dat'));
       const generatedPresetExists = fs.existsSync(path.join(TARGET_DIR, 'preset.yml'));
       const targetHasContent = fs.existsSync(TARGET_DIR) && fs.readdirSync(TARGET_DIR).length > 0;
-      const forceFreshOfficialTarget = isOfficialPreset && targetHasContent && !dataExists;
-      const needsReset = forceFreshOfficialTarget || (!generatedPresetExists && !dataExists && targetHasContent);
+      // 👇 リストア時に作成した「.restore_pending」があるかチェック
+      const restoreMarkerPath = path.join(TARGET_DIR, '.restore_pending');
+      const isRestorePending = fs.existsSync(restoreMarkerPath);
 
+      const forceFreshOfficialTarget = isOfficialPreset && targetHasContent && !dataExists;
+
+      // 👇 「isRestorePending」の場合は、強制的に needsReset = true にする
+      const needsReset = isRestorePending || forceFreshOfficialTarget || (!generatedPresetExists && !dataExists && targetHasContent);
+
+      // 👇 needsReset が確定したら、マーカーファイルを安全に削除しておく
+      if (isRestorePending) {
+        try {
+          fs.unlinkSync(restoreMarkerPath);
+          broadcastLog('[System] 🚩 Restore pending flag cleared. Proceeding with stashing reset sequence.\n');
+        } catch { /* ignore */ }
+      }
       // Stash restored identity files so config sees an empty target dir
       // NOTE: TARGET_DIR is a Docker volume mount, so fs.renameSync across
       // to /tmp fails with EXDEV.  Use copy + delete instead.
@@ -7500,8 +7596,13 @@ app.post('/api/commands/start', async (req, res) => {
       // symbol-bootstrap to generate new random values → mismatch with the
       // imported nemesis block → "invalid generation hash proof" or
       // "nemesis public key does not match network".
-      const hasImportedSeedForStart = fs.existsSync(path.join(SEED_DIR, '00000', '00001.dat'));
 
+
+
+
+
+      const isRestoringFromStash = fs.existsSync(path.join(STASH_DIR, 'nemesis'));
+      const hasImportedSeedForStart = fs.existsSync(path.join(SEED_DIR, '00000', '00001.dat'));
       // ── Testnet / Mainnet: strip networkProperties from custom-preset.yml ──
       // When using an official network preset (testnet / mainnet), chain and
       // plugin parameters are defined by the base preset.  If our custom-preset.yml
@@ -7509,8 +7610,11 @@ app.post('/api/commands/start', async (req, res) => {
       // they override the official values and cause:
       //   "nemesis block state hash does not match calculated state hash"
       // Only safe overrides: nodes, gateways, docker images, privateKeySecurityMode.
+
+
       if (basePreset === 'testnet' || basePreset === 'mainnet') {
         try {
+
           const officialDoc = yaml.load(fs.readFileSync(PRESET_PATH, 'utf-8')) as Record<string, unknown>;
           let stripped = false;
           // Remove networkProperties entirely — all chain/plugin/identity values
@@ -7567,6 +7671,7 @@ app.post('/api/commands/start', async (req, res) => {
             if (k in officialDoc) { delete (officialDoc as any)[k]; stripped = true; }
           }
 
+
           if (stripped) {
             fs.writeFileSync(PRESET_PATH, yaml.dump(officialDoc, { lineWidth: -1 }), 'utf-8');
             broadcastLog(`[System] Stripped networkProperties & chain overrides from custom-preset.yml (using ${basePreset} base preset).\n`);
@@ -7574,17 +7679,19 @@ app.post('/api/commands/start', async (req, res) => {
         } catch (e: any) {
           broadcastLog(`[System] ⚠️  Could not strip network overrides: ${e.message}\n`);
         }
+
+
       }
 
-      if (!dataExists && !generatedPresetExists && !hasImportedSeedForStart) {
+
+      // 💡!isRestoringFromStash を条件に追加し、リストア中はハッシュの自動削除をスキップさせる！
+      if (!dataExists && !generatedPresetExists && !hasImportedSeedForStart && !isRestoringFromStash) {
         try {
           const freshDoc = yaml.load(fs.readFileSync(PRESET_PATH, 'utf-8')) as Record<string, unknown>;
           const freshNp = freshDoc?.networkProperties as Record<string, unknown> | undefined;
           const freshChain = (freshNp?.chain as Record<string, unknown> | undefined);
           let cleared = false;
 
-          // Keys that are generated by nemgen / symbol-bootstrap and must NOT
-          // be pre-set when creating a brand-new custom network.
           const NP_STALE_KEYS = ['nemesisGenerationHashSeed', 'nemesisSignerPublicKey'] as const;
           const CHAIN_STALE_KEYS = ['currencyMosaicId', 'harvestingMosaicId'] as const;
 
@@ -7604,23 +7711,26 @@ app.post('/api/commands/start', async (req, res) => {
         } catch (e: any) {
           broadcastLog(`[System] ⚠️  Could not clear stale keys: ${e.message}\n`);
         }
-      } else if (hasImportedSeedForStart) {
-        broadcastLog('[System] 📦 Join mode detected (imported seed exists) — preserving network identity keys in custom-preset.yml.\n');
+      } else if (hasImportedSeedForStart || isRestoringFromStash) {
+        // 💡 ログを分かりやすく変更
+        broadcastLog('[System] 📦 Existing network identity detected (join/restore) — preserving network identity keys in custom-preset.yml.\n');
       }
 
+      // ─── Symbol Bootstrap Config コマンドの実行 ───
       const configArgs = [
         '-p', basePreset,
         '-a', assembly,
         '--password', password,
       ];
-      if (!isOfficialPreset) {
-        configArgs.splice(4, 0, '-c', 'custom-preset.yml');
-      } else {
-        broadcastLog(`[System] Official preset (${basePreset}) detected — using symbol-bootstrap defaults (no custom preset file).\n`);
-      }
+
+      // custom-preset.yml を確実に適用
+      configArgs.push('-c', 'custom-preset.yml');
+
+      // 既存データディレクトリがある場合のみ upgrade (リストア時は不要)
       if (dataExists) {
         configArgs.push('--upgrade');
       }
+
       // needsReset: target was cleared above, no flag needed
       await runBootstrapCommand('config', configArgs, {
         stateWhileRunning: 'starting',
@@ -7859,63 +7969,63 @@ app.post('/api/commands/start', async (req, res) => {
         if (isOfficialPreset) {
           broadcastLog(`[System] Step 4e – Skipped manual seed overwrite for official preset (${basePreset}).\n`);
         } else {
-        const nemSeedDir00 = path.join(TARGET_DIR, 'nemesis', 'seed', '00000');
-        const nodesBaseDir  = path.join(TARGET_DIR, 'nodes');
-        const seed00001     = path.join(nemSeedDir00, '00001.dat');
-        if (fs.existsSync(seed00001) && fs.existsSync(nodesBaseDir)) {
-          broadcastLog('[System] Step 4e – Installing genesis block to node seed directories...\n');
-          const seedFiles = fs.readdirSync(nemSeedDir00);
-          for (const nodeName of fs.readdirSync(nodesBaseDir)) {
-            const nodeDir       = path.join(nodesBaseDir, nodeName);
-            const nodeSeedDir00 = path.join(nodeDir, 'seed', '00000');
-            const nodeDataDir   = path.join(nodeDir, 'data');
-            const nodeDataDir00 = path.join(nodeDataDir, '00000');
+          const nemSeedDir00 = path.join(TARGET_DIR, 'nemesis', 'seed', '00000');
+          const nodesBaseDir = path.join(TARGET_DIR, 'nodes');
+          const seed00001 = path.join(nemSeedDir00, '00001.dat');
+          if (fs.existsSync(seed00001) && fs.existsSync(nodesBaseDir)) {
+            broadcastLog('[System] Step 4e – Installing genesis block to node seed directories...\n');
+            const seedFiles = fs.readdirSync(nemSeedDir00);
+            for (const nodeName of fs.readdirSync(nodesBaseDir)) {
+              const nodeDir = path.join(nodesBaseDir, nodeName);
+              const nodeSeedDir00 = path.join(nodeDir, 'seed', '00000');
+              const nodeDataDir = path.join(nodeDir, 'data');
+              const nodeDataDir00 = path.join(nodeDataDir, '00000');
 
-            // Always update the node's seed/ directory (catapult's copy source)
-            fs.mkdirSync(nodeSeedDir00, { recursive: true });
-            for (const f of seedFiles) {
-              fs.copyFileSync(path.join(nemSeedDir00, f), path.join(nodeSeedDir00, f));
-            }
-            broadcastLog(`[System] ✅ ${nodeName}/seed/00000/ updated: ${seedFiles.join(', ')}\n`);
-
-            // Only force-update data/00000/ on upgrade/restart (non-empty data dir).
-            // On fresh start, leave data/00000/ empty so the container's own
-            // seed→data copy works without EEXIST conflicts.
-            const dataHasBlocks = fs.existsSync(path.join(nodeDataDir00, '00001.dat'));
-            if (dataHasBlocks) {
+              // Always update the node's seed/ directory (catapult's copy source)
+              fs.mkdirSync(nodeSeedDir00, { recursive: true });
               for (const f of seedFiles) {
-                // Skip overwriting hashes.dat if the existing one is larger —
-                // it contains hashes for blocks generated beyond genesis.
-                // Overwriting with the shorter seed version causes:
-                //   "couldn't seek past end of file ./data/00000/hashes.dat"
-                if (f === 'hashes.dat') {
-                  const existingPath = path.join(nodeDataDir00, f);
-                  if (fs.existsSync(existingPath)) {
-                    const existingSize = fs.statSync(existingPath).size;
-                    const seedSize = fs.statSync(path.join(nemSeedDir00, f)).size;
-                    if (existingSize >= seedSize) {
-                      broadcastLog(`[System]   Skipping hashes.dat (existing ${existingSize}B ≥ seed ${seedSize}B)\n`);
-                      continue;
+                fs.copyFileSync(path.join(nemSeedDir00, f), path.join(nodeSeedDir00, f));
+              }
+              broadcastLog(`[System] ✅ ${nodeName}/seed/00000/ updated: ${seedFiles.join(', ')}\n`);
+
+              // Only force-update data/00000/ on upgrade/restart (non-empty data dir).
+              // On fresh start, leave data/00000/ empty so the container's own
+              // seed→data copy works without EEXIST conflicts.
+              const dataHasBlocks = fs.existsSync(path.join(nodeDataDir00, '00001.dat'));
+              if (dataHasBlocks) {
+                for (const f of seedFiles) {
+                  // Skip overwriting hashes.dat if the existing one is larger —
+                  // it contains hashes for blocks generated beyond genesis.
+                  // Overwriting with the shorter seed version causes:
+                  //   "couldn't seek past end of file ./data/00000/hashes.dat"
+                  if (f === 'hashes.dat') {
+                    const existingPath = path.join(nodeDataDir00, f);
+                    if (fs.existsSync(existingPath)) {
+                      const existingSize = fs.statSync(existingPath).size;
+                      const seedSize = fs.statSync(path.join(nemSeedDir00, f)).size;
+                      if (existingSize >= seedSize) {
+                        broadcastLog(`[System]   Skipping hashes.dat (existing ${existingSize}B ≥ seed ${seedSize}B)\n`);
+                        continue;
+                      }
                     }
                   }
+                  fs.copyFileSync(path.join(nemSeedDir00, f), path.join(nodeDataDir00, f));
                 }
-                fs.copyFileSync(path.join(nemSeedDir00, f), path.join(nodeDataDir00, f));
+                broadcastLog(`[System] ✅ ${nodeName}/data/00000/ updated (upgrade mode)\n`);
               }
-              broadcastLog(`[System] ✅ ${nodeName}/data/00000/ updated (upgrade mode)\n`);
-            }
 
-            // Remove stale lock files (prevents false recovery-mode on startup)
-            for (const lf of ['server.lock', 'broker.lock', 'recovery.lock']) {
-              const lfPath = path.join(nodeDataDir, lf);
-              if (fs.existsSync(lfPath)) {
-                fs.rmSync(lfPath, { force: true });
-                broadcastLog(`[System]   Removed stale lock: ${lf}\n`);
+              // Remove stale lock files (prevents false recovery-mode on startup)
+              for (const lf of ['server.lock', 'broker.lock', 'recovery.lock']) {
+                const lfPath = path.join(nodeDataDir, lf);
+                if (fs.existsSync(lfPath)) {
+                  fs.rmSync(lfPath, { force: true });
+                  broadcastLog(`[System]   Removed stale lock: ${lf}\n`);
+                }
               }
             }
+          } else {
+            broadcastLog('[System] Step 4e – nemesis/seed/00000/00001.dat not found, skipping\n');
           }
-        } else {
-          broadcastLog('[System] Step 4e – nemesis/seed/00000/00001.dat not found, skipping\n');
-        }
         }
       }
 
@@ -7933,63 +8043,63 @@ app.post('/api/commands/start', async (req, res) => {
         if (isOfficialPreset) {
           broadcastLog(`[System] Step 4f – Skipped for official preset (${basePreset}); preserving bootstrap generation hash and mosaic IDs.\n`);
         } else {
-        try {
-          const presetDocForHash = yaml.load(fs.readFileSync(PRESET_PATH, 'utf-8')) as Record<string, unknown>;
-          const npForHash = presetDocForHash?.networkProperties as Record<string, unknown> | undefined;
-          const hashForStep4f = (npForHash?.nemesisGenerationHashSeed as string | undefined)?.trim()?.toUpperCase();
-          // In join-node mode, also enforce correct mosaic IDs from custom-preset.yml.
-          // backfillMosaicIds (Step 1b) already patched nodes/ but gateways/ was not
-          // yet created at that point.  Re-apply here now that gateways/ exists.
-          const chainForStep4f = (npForHash?.chain as Record<string, unknown> | undefined) ?? {};
-          const currencyFor4f  = String(chainForStep4f.currencyMosaicId  ?? '').trim();
-          const harvestFor4f   = String(chainForStep4f.harvestingMosaicId ?? '').trim();
-          const patchCfg4f = (cfgPath: string): void => {
-            if (!fs.existsSync(cfgPath)) return;
-            let c = fs.readFileSync(cfgPath, 'utf-8');
-            let changed4f = false;
-            if (hashForStep4f) {
-              const m4f = c.match(/^generationHashSeed\s*=\s*(\S+)/m);
-              if (m4f && m4f[1].trim().toUpperCase() !== hashForStep4f) {
-                c = c.replace(/^(generationHashSeed\s*=\s*)\S+/m, `$1${hashForStep4f}`);
-                changed4f = true;
-                broadcastLog(`[Step4f] generationHashSeed patched in ${path.relative(TARGET_DIR, cfgPath)}\n`);
+          try {
+            const presetDocForHash = yaml.load(fs.readFileSync(PRESET_PATH, 'utf-8')) as Record<string, unknown>;
+            const npForHash = presetDocForHash?.networkProperties as Record<string, unknown> | undefined;
+            const hashForStep4f = (npForHash?.nemesisGenerationHashSeed as string | undefined)?.trim()?.toUpperCase();
+            // In join-node mode, also enforce correct mosaic IDs from custom-preset.yml.
+            // backfillMosaicIds (Step 1b) already patched nodes/ but gateways/ was not
+            // yet created at that point.  Re-apply here now that gateways/ exists.
+            const chainForStep4f = (npForHash?.chain as Record<string, unknown> | undefined) ?? {};
+            const currencyFor4f = String(chainForStep4f.currencyMosaicId ?? '').trim();
+            const harvestFor4f = String(chainForStep4f.harvestingMosaicId ?? '').trim();
+            const patchCfg4f = (cfgPath: string): void => {
+              if (!fs.existsSync(cfgPath)) return;
+              let c = fs.readFileSync(cfgPath, 'utf-8');
+              let changed4f = false;
+              if (hashForStep4f) {
+                const m4f = c.match(/^generationHashSeed\s*=\s*(\S+)/m);
+                if (m4f && m4f[1].trim().toUpperCase() !== hashForStep4f) {
+                  c = c.replace(/^(generationHashSeed\s*=\s*)\S+/m, `$1${hashForStep4f}`);
+                  changed4f = true;
+                  broadcastLog(`[Step4f] generationHashSeed patched in ${path.relative(TARGET_DIR, cfgPath)}\n`);
+                }
+              }
+              if (currencyFor4f) {
+                const mc = c.match(/^currencyMosaicId\s*=\s*(\S+)/m);
+                if (mc && mc[1].trim() !== currencyFor4f) {
+                  c = c.replace(/^(currencyMosaicId\s*=\s*)\S+/m, `$1${currencyFor4f}`);
+                  changed4f = true;
+                  broadcastLog(`[Step4f] currencyMosaicId patched in ${path.relative(TARGET_DIR, cfgPath)}\n`);
+                }
+              }
+              if (harvestFor4f) {
+                const mh = c.match(/^harvestingMosaicId\s*=\s*(\S+)/m);
+                if (mh && mh[1].trim() !== harvestFor4f) {
+                  c = c.replace(/^(harvestingMosaicId\s*=\s*)\S+/m, `$1${harvestFor4f}`);
+                  changed4f = true;
+                  broadcastLog(`[Step4f] harvestingMosaicId patched in ${path.relative(TARGET_DIR, cfgPath)}\n`);
+                }
+              }
+              if (changed4f) fs.writeFileSync(cfgPath, c, 'utf-8');
+            };
+            const nodesDir4f = path.join(TARGET_DIR, 'nodes');
+            if (fs.existsSync(nodesDir4f)) {
+              for (const nn of fs.readdirSync(nodesDir4f)) {
+                for (const cd of ['server-config', 'broker-config']) {
+                  patchCfg4f(path.join(nodesDir4f, nn, cd, 'resources', 'config-network.properties'));
+                }
               }
             }
-            if (currencyFor4f) {
-              const mc = c.match(/^currencyMosaicId\s*=\s*(\S+)/m);
-              if (mc && mc[1].trim() !== currencyFor4f) {
-                c = c.replace(/^(currencyMosaicId\s*=\s*)\S+/m, `$1${currencyFor4f}`);
-                changed4f = true;
-                broadcastLog(`[Step4f] currencyMosaicId patched in ${path.relative(TARGET_DIR, cfgPath)}\n`);
+            const gwDir4f = path.join(TARGET_DIR, 'gateways');
+            if (fs.existsSync(gwDir4f)) {
+              for (const gw of fs.readdirSync(gwDir4f)) {
+                patchCfg4f(path.join(gwDir4f, gw, 'api-node-config', 'config-network.properties'));
               }
             }
-            if (harvestFor4f) {
-              const mh = c.match(/^harvestingMosaicId\s*=\s*(\S+)/m);
-              if (mh && mh[1].trim() !== harvestFor4f) {
-                c = c.replace(/^(harvestingMosaicId\s*=\s*)\S+/m, `$1${harvestFor4f}`);
-                changed4f = true;
-                broadcastLog(`[Step4f] harvestingMosaicId patched in ${path.relative(TARGET_DIR, cfgPath)}\n`);
-              }
-            }
-            if (changed4f) fs.writeFileSync(cfgPath, c, 'utf-8');
-          };
-          const nodesDir4f = path.join(TARGET_DIR, 'nodes');
-          if (fs.existsSync(nodesDir4f)) {
-            for (const nn of fs.readdirSync(nodesDir4f)) {
-              for (const cd of ['server-config', 'broker-config']) {
-                patchCfg4f(path.join(nodesDir4f, nn, cd, 'resources', 'config-network.properties'));
-              }
-            }
+          } catch (e: any) {
+            broadcastLog(`[GenerationHash] Step 4f warning: ${e.message}\n`);
           }
-          const gwDir4f = path.join(TARGET_DIR, 'gateways');
-          if (fs.existsSync(gwDir4f)) {
-            for (const gw of fs.readdirSync(gwDir4f)) {
-              patchCfg4f(path.join(gwDir4f, gw, 'api-node-config', 'config-network.properties'));
-            }
-          }
-        } catch (e: any) {
-          broadcastLog(`[GenerationHash] Step 4f warning: ${e.message}\n`);
-        }
         }
       }
 
